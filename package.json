@@ -1,0 +1,13 @@
+{
+  "name": "glog",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "dev": "node scripts/dev.js",
+    "deploy": "npm run build && wrangler deploy",
+    "db:local": "wrangler d1 migrations apply glog --local",
+    "art": "node scripts/art.js"
+  }
+}

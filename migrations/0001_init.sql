@@ -1,0 +1,23 @@
+CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS posts (
+  slug TEXT PRIMARY KEY, title TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '',
+  category TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '[]',
+  cover TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '',
+  audio TEXT NOT NULL DEFAULT '', video TEXT NOT NULL DEFAULT '', autoplay INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft','published')),
+  password TEXT NOT NULL DEFAULT '', featured INTEGER NOT NULL DEFAULT 0,
+  published_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  likes INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS published_posts ON posts(status, published_at DESC);
+CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS rate_limits (id TEXT PRIMARY KEY, count INTEGER NOT NULL, expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS comments (
+  id TEXT PRIMARY KEY, slug TEXT NOT NULL REFERENCES posts(slug) ON DELETE CASCADE,
+  name TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL, approved INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS post_comments ON comments(slug, approved, created_at);
+CREATE TABLE IF NOT EXISTS reactions (
+  slug TEXT NOT NULL REFERENCES posts(slug) ON DELETE CASCADE, visitor TEXT NOT NULL,
+  PRIMARY KEY (slug, visitor)
+);
