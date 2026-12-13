@@ -1,5 +1,10 @@
 import { defaults, samples } from './content.js';
 import { safeUrl } from './urls.js';
+import { basicSetup } from 'codemirror';
+import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
+import { languages } from '@codemirror/language-data';
+import { EditorView, keymap } from '@codemirror/view';
+import { Compartment } from '@codemirror/state';
 import './style.css';
 
 const iconModules = import.meta.glob('/node_modules/lucide-static/icons/{house,notebook-pen,archive,user-round,search,sun,moon,arrow-right,chevron-right,calendar,clock,lock,heart,rss,menu,x,sparkles,flower-2,quote,coffee,tag,grid-2x2,settings,pencil,book-open,log-out,plus,message-circle,arrow-up,external-link,play,cat,image,layout-dashboard,check,eye,trash-2}.svg',{eager:true,query:'?raw',import:'default'});
@@ -12,6 +17,10 @@ const date = value => String(value || '').slice(0,10).replaceAll('-','.');
 const reading = p => Math.max(1,Math.ceil(((p.body || p.summary || '').length)/450));
 const app=document.querySelector('#app');
 let renderMarkdown;
+let renderDiagrams;
+let editorPreviewTimer=0;
+let codeEditorView;
+let editorThemeCompartment;
 let config=defaults, posts=samples.map(p=>({...p,likes:0})), online=false;
 let filter='全部', searchQuery='', routeId=0, menuOpen=false, page=1, adminTab='posts', dashboardData, articleData;
 const nav=[['/','house','首页'],['/posts','notebook-pen','文章'],['/archive','archive','归档'],['/about','user-round','关于']];
@@ -48,6 +57,8 @@ function header(path) {
 }
 const footer=()=>'<footer class="footer"><span>© '+new Date().getFullYear()+' '+escape(config.siteName)+' <span class="footer-heart">♡</span> 用心记录每一天</span><a href="/rss.xml" target="_blank" rel="noopener">'+icon('rss',15)+' RSS</a></footer>';
 function layout(path, content) {
+  codeEditorView?.destroy();
+  codeEditorView=undefined;
   const oldDialog=app.querySelector('dialog[open]');
   if (oldDialog) oldDialog.close();
   app.innerHTML=sidebar(path)+'<div class="workspace">'+header(path)+'<main id="content" class="content" tabindex="-1">'+content+'</main>'+footer()+'</div><dialog class="search-dialog" aria-label="搜索文章"><div class="dialog-top">'+icon('search',21)+'<input id="search-input" type="search" placeholder="搜索标题、分类或标签…" autocomplete="off" aria-label="搜索文章"><button class="icon-btn" data-action="close-search" aria-label="关闭搜索">'+icon('x',19)+'</button></div><div class="search-results" id="search-results"></div></dialog><div class="toast" role="status" hidden></div>';
@@ -102,6 +113,61 @@ function attachAudio() {
   const audio=app.querySelector('audio[data-autoplay]');
   if (audio) audio.play().catch(()=>{const button=app.querySelector('.play-fallback'); if(button)button.hidden=false;});
 }
+function updateEditorPreview() {
+  const editor=app.querySelector('[data-editor-source]');
+  const preview=app.querySelector('#md-preview');
+  if(!editor||!preview||!renderMarkdown)return;
+  preview.innerHTML=renderMarkdown(editor.value,{prefix:'live-preview'}).html;
+  renderDiagrams?.(preview);
+}
+function initializeEditor() {
+  const editor=app.querySelector('[data-editor-source]');
+  const mount=app.querySelector('#markdown-editor');
+  if(!editor||!mount||!renderMarkdown)return;
+  editorThemeCompartment=new Compartment();
+  const wrapSelection=(before,after,placeholder)=>({state,dispatch})=>{
+    const {from,to}=state.selection.main;
+    const selected=state.doc.sliceString(from,to)||placeholder;
+    dispatch({changes:{from,to,insert:before+selected+after},selection:{anchor:from+before.length,head:from+before.length+selected.length},scrollIntoView:true,userEvent:'input'});
+    return true;
+  };
+  const shortcutKeys=keymap.of([
+    {key:'Mod-b',run:wrapSelection('**','**','粗体文字')},
+    {key:'Mod-i',run:wrapSelection('*','*','斜体文字')},
+    {key:'Mod-k',run:wrapSelection('[','](https://example.com)','链接文字')},
+    {key:'Mod-s',run:()=>{app.querySelector('form[data-form="post"]')?.requestSubmit();return true;}},
+  ]);
+  codeEditorView=new EditorView({
+    doc:editor.value,
+    parent:mount,
+    extensions:[
+      shortcutKeys,
+      basicSetup,
+      markdown({base:markdownLanguage,codeLanguages:languages}),
+      editorThemeCompartment.of(editorTheme()),
+      EditorView.contentAttributes.of({id:'post-body','aria-label':'Markdown 源码','spellcheck':'false'}),
+      EditorView.updateListener.of(update=>{
+        if(!update.docChanged)return;
+        editor.value=update.state.doc.toString();
+        clearTimeout(editorPreviewTimer);
+        editorPreviewTimer=setTimeout(updateEditorPreview,180);
+      }),
+    ],
+  });
+  editor.hidden=true;
+  updateEditorPreview();
+}
+function editorTheme(dark=document.documentElement.dataset.theme==='dark') {
+  return EditorView.theme({
+    '&':{fontSize:'13px',height:'min(70vh,760px)',backgroundColor:'var(--bg)',color:'var(--ink)'},
+    '.cm-scroller':{fontFamily:'Consolas, "Cascadia Code", monospace',overflow:'auto'},
+    '.cm-content':{minHeight:'540px',padding:'14px'},
+    '.cm-gutters':{backgroundColor:'var(--surface)',color:'var(--muted)',borderRight:'1px solid var(--line)'},
+    '.cm-activeLineGutter,.cm-activeLine':{backgroundColor:'color-mix(in srgb,var(--accent) 8%,transparent)'},
+    '.cm-selectionBackground':{backgroundColor:'color-mix(in srgb,var(--accent) 24%,transparent) !important'},
+    '&.cm-focused':{outline:'2px solid color-mix(in srgb,var(--accent) 65%,transparent)',outlineOffset:'1px'},
+  },{dark});
+}
 
 const inputField=(name,label,value='',attrs='')=>'<label>'+label+'<input name="'+name+'" value="'+escape(value)+'" '+attrs+'></label>';
 const area=(name,label,value='',attrs='')=>'<label>'+label+'<textarea name="'+name+'" '+attrs+'>'+escape(value)+'</textarea></label>';
@@ -143,9 +209,15 @@ function editPost(p={}) {
     inputField('newPassword',p.locked?'更换文章密码（留空保留）':'文章密码（可选）','','type="password" minlength="6" maxlength="200" autocomplete="new-password"')+
     '</div><div class="admin-actions">'+check('autoplay','打开文章时尝试播放音乐',p.autoplay)+check('featured','标为精选',p.featured)+(p.locked?check('clearPassword','移除文章密码',false):'')+'</div>'+
     area('summary','摘要',p.summary,'rows="3" maxlength="600"')+
-    '<div class="editor-toolbar"><button type="button" class="button secondary" data-action="import-md">'+icon('book-open',16)+' 导入 Markdown</button><input type="file" id="md-file" accept=".md,.markdown,text/markdown,text/plain" hidden><button type="button" class="button secondary" data-action="preview">'+icon('eye',17)+' 预览</button></div>'+
-    area('body','正文（Markdown）',p.body,'rows="18" maxlength="200000" class="editor"')+'<div class="markdown preview" id="md-preview" hidden></div><button class="button primary">保存文章</button><p role="status" class="form-status"></p></form>';
+    '<div class="editor-heading"><span>正文</span><small>支持完整 Markdown、数学公式、代码高亮和剧透语法</small></div>'+editorToolbar()+
+    '<div class="online-editor"><div class="code-editor-column"><label class="editor-input-label" for="post-body">Markdown 源码</label><textarea id="post-body-fallback" data-editor-source name="body" maxlength="200000" class="editor" placeholder="# 写下你的故事…" spellcheck="false">'+escape(p.body||'')+'</textarea><div class="code-editor-mount" id="markdown-editor"></div></div><section class="preview-pane" aria-label="实时预览"><div class="preview-label">实时预览</div><div class="markdown preview" id="md-preview"></div></section></div>'+editorHelp()+'<button class="button primary">保存文章</button><p role="status" class="form-status"></p></form>';
 }
+function editorToolbar(){
+  return '<div class="editor-toolbar" role="group" aria-label="Markdown 工具栏">'+
+    [['bold','粗体'],['italic','斜体'],['heading','标题'],['quote','引用'],['ul','无序列表'],['ol','有序列表'],['task','待办'],['link','链接'],['image','图片'],['code','代码'],['table','表格'],['spoiler','黑幕'],['math','公式'],['mermaid','流程图']].map(([action,label])=>'<button type="button" class="button secondary editor-tool" data-insert="'+action+'" title="'+label+'">'+label+'</button>').join('')+
+    '<span class="toolbar-spacer"></span><button type="button" class="button secondary" data-action="import-md">'+icon('book-open',16)+' 导入 .md</button><input type="file" id="md-file" accept=".md,.markdown,text/markdown,text/plain" hidden><button type="button" class="button secondary" data-action="source" aria-pressed="false">只看源码</button><button type="button" class="button secondary" data-action="preview" aria-pressed="false">只看预览</button></div>';
+}
+function editorHelp(){return '<details class="editor-reference"><summary>Markdown 扩展语法与帮助</summary><div class="reference-grid"><code>~~删除线~~　==高亮==　!!点击揭晓!!</code><code>++插入++　H~2~O　x^2^　:smile:</code><code>:::note 提示\n提示内容\n:::</code><code>:::warning 注意\n注意内容\n:::</code><code>:::details 展开阅读\n折叠的内容\n:::</code><code>文字 {#自定义编号 .自定义样式}</code><code>*[HTML]: 超文本标记语言\n\nHTML 支持缩写注释。</code><code>$$\n\\sum_{i=1}^n i\n$$\n\n\`\`\`mermaid\nflowchart LR\n  A --> B\n\`\`\`</code><code>![图片描述](图片地址 "可选标题")</code></div><p class="reference-note">正文支持安全清理后的 HTML；快捷键 Ctrl/⌘+B、Ctrl/⌘+I、Ctrl/⌘+K 可插入常用格式。</p></details>';}
 const notFound=()=>heading('book-open','没有找到这个页面','可以从首页继续阅读。')+'<a class="button primary" href="/">返回首页</a>';
 
 async function renderRoute({focus=false}={}) {
@@ -154,7 +226,7 @@ async function renderRoute({focus=false}={}) {
   document.title=path==='/'?config.siteName+' · '+config.siteNote:(title||'Glog')+' · '+config.siteName;
   articleData=null;
   if (path.startsWith('/post/') || path==='/about' || (path==='/' && config.blocks.length) || path==='/admin/new' || path.startsWith('/admin/edit/')) {
-    ({renderMarkdown} = await import('./markdown.js'));
+    ({renderMarkdown,renderDiagrams} = await import('./markdown.js'));
     if (id!==routeId) return;
   }
   let content;
@@ -189,6 +261,8 @@ async function renderRoute({focus=false}={}) {
   } else content=notFound();
   if (id!==routeId) return;
   layout(path,content); attachAudio();
+  if(renderDiagrams) renderDiagrams(app);
+  initializeEditor();
   if(focus) document.querySelector('#content').focus({preventScroll:true});
   if(location.hash) {
     const target=document.getElementById(location.hash.slice(1));
@@ -199,6 +273,8 @@ function go(url) {
   history.pushState({},'',url);
   filter='全部'; page=1; menuOpen=false;
   window.scrollTo(0,0);
+  editorPreviewTimer && clearTimeout(editorPreviewTimer);
+  editorPreviewTimer=0;
   renderRoute({focus:true});
 }
 function toast(message) {
@@ -226,6 +302,11 @@ function updateListing() {
   if (region) region.innerHTML=listing(current,new URLSearchParams(location.search).get('tag')||'');
 }
 app.addEventListener('click',async e=>{
+  const markdownSpoiler=e.target.closest('.md-spoiler');
+  if(markdownSpoiler) {
+    markdownSpoiler.classList.toggle('revealed');
+    markdownSpoiler.setAttribute('aria-label',markdownSpoiler.classList.contains('revealed')?'剧透内容':'剧透内容，点击显示');
+  }
   const link=e.target.closest('a[href]');
   if(link&&!link.target&&!e.metaKey&&!e.ctrlKey&&!e.shiftKey&&!e.altKey&&e.button===0) {
     const url=new URL(link.href,location.href);
@@ -244,6 +325,7 @@ app.addEventListener('click',async e=>{
       const current=document.documentElement.dataset.theme;
       const theme=current==='dark'?'light':'dark';
       document.documentElement.dataset.theme=theme; localStorage.setItem('glog-theme',theme);
+      if(codeEditorView&&editorThemeCompartment) codeEditorView.dispatch({effects:editorThemeCompartment.reconfigure(editorTheme(theme==='dark'))});
       button.innerHTML=icon(theme==='dark'?'moon':'sun',20);
     }
     if (action==='menu') {
@@ -271,10 +353,18 @@ app.addEventListener('click',async e=>{
     if(action==='move-up') {const row=button.closest('fieldset'); if(row.previousElementSibling){row.parentNode.insertBefore(row,row.previousElementSibling);button.focus();}}
     if(action==='import-md') document.querySelector('#md-file').click();
     if(action==='preview') {
-      const preview=document.querySelector('#md-preview');
-      preview.hidden=!preview.hidden;
-      if(!preview.hidden)preview.innerHTML=renderMarkdown(button.form.elements.body.value,{prefix:'preview'}).html;
-      button.setAttribute('aria-expanded',String(!preview.hidden));
+      const editor=document.querySelector('.online-editor');
+      editor?.classList.remove('source-only');
+      editor?.classList.toggle('preview-only');
+      button.setAttribute('aria-pressed',String(editor?.classList.contains('preview-only')));
+      app.querySelector('[data-action="source"]')?.setAttribute('aria-pressed','false');
+    }
+    if(action==='source') {
+      const editor=document.querySelector('.online-editor');
+      editor?.classList.remove('preview-only');
+      editor?.classList.toggle('source-only');
+      button.setAttribute('aria-pressed',String(editor?.classList.contains('source-only')));
+      app.querySelector('[data-action="preview"]')?.setAttribute('aria-pressed','false');
     }
     if(comment || deleteComment || deletePost) {
       if((deleteComment||deletePost)&&!confirm('确定删除这条内容？'))return;
@@ -289,6 +379,31 @@ app.addEventListener('click',async e=>{
 });
 app.addEventListener('input',e=>{
   if(e.target.id==='search-input'){searchQuery=e.target.value;showResults();}
+});
+app.addEventListener('keydown',e=>{
+  const spoiler=e.target.closest?.('.md-spoiler');
+  if(spoiler&&(e.key==='Enter'||e.key===' ')) {e.preventDefault();spoiler.click();return;}
+});
+app.addEventListener('click',e=>{
+  const tool=e.target.closest('[data-insert]');
+  if(!tool)return;
+  const editor=document.querySelector('[data-editor-source]');
+  if(!editor)return;
+  const templates={bold:['**','**','粗体文字'],italic:['*','*','斜体文字'],heading:['## ','','小标题'],quote:['> ','','引用文字'],ul:['- ','','列表项'],ol:['1. ','','列表项'],task:['- [ ] ','','待办事项'],link:['[','](https://example.com)','链接文字'],image:['![','](https://example.com/image.gif)','图片描述'],code:['`','`','代码'],table:['| 列 1 | 列 2 |\n| --- | --- |\n| 单元格 | 单元格 |','',''],spoiler:['!!','!!','点击查看的内容'],math:['$','$','\\LaTeX'],mermaid:['```mermaid\n','\n```','flowchart LR\n  A[开始] --> B[结束]']};
+  const [before,after,placeholder]=templates[tool.dataset.insert];
+  if(codeEditorView) {
+    const {from,to}=codeEditorView.state.selection.main;
+    const selected=codeEditorView.state.doc.sliceString(from,to)||placeholder;
+    codeEditorView.dispatch({changes:{from,to,insert:before+selected+after},selection:{anchor:from+before.length,head:from+before.length+selected.length},scrollIntoView:true,userEvent:'input'});
+    codeEditorView.focus();
+    return;
+  }
+  const start=editor.selectionStart,end=editor.selectionEnd;
+  const selected=editor.value.slice(start,end)||placeholder;
+  editor.setRangeText(before+selected+after,start,end,'select');
+  editor.focus();
+  editor.setSelectionRange(start+before.length,start+before.length+selected.length);
+  editor.dispatchEvent(new Event('input',{bubbles:true}));
 });
 app.addEventListener('change',async e=>{
   if(e.target.name==='mascot') {
@@ -305,7 +420,10 @@ app.addEventListener('change',async e=>{
   if(file.size>800000){toast('Markdown 文件过大。');return;}
   const text=await file.text();
   if(text.length>200000){toast('正文最多 200,000 个字符。');return;}
-  e.target.form.elements.body.value=text;
+  if(codeEditorView) {
+    codeEditorView.dispatch({changes:{from:0,to:codeEditorView.state.doc.length,insert:text}});
+    codeEditorView.focus();
+  } else e.target.form.elements.body.value=text;
   toast('Markdown 已导入。');
 });
 app.addEventListener('submit',async e=>{
@@ -323,7 +441,7 @@ app.addEventListener('submit',async e=>{
     if(kind==='unlock'){
       const id=routeId;
       const data=await api('/api/posts/'+form.dataset.slug+'/unlock','POST',fields);
-      if(id===routeId){articleData=data;layout(location.pathname,articleHtml(data));attachAudio();document.querySelector('#content').focus();}
+      if(id===routeId){articleData=data;layout(location.pathname,articleHtml(data));attachAudio();if(renderDiagrams)renderDiagrams(app);document.querySelector('#content').focus();}
     }
     if(kind==='comment'){
       await api('/api/posts/'+form.dataset.slug+'/comments','POST',fields);
