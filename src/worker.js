@@ -108,10 +108,45 @@ async function admin(req, env, path, input) {
     return json({ok:true},200,{'set-cookie':setCookie(req,'glog_session','',0)});
   }
   if (path === '/api/admin/dashboard' && method === 'GET') {
-    const [config,posts,comments] = await Promise.all([settings(db),
-      db.prepare("SELECT slug,title,status,featured,published_at,password<>'' AS locked,likes FROM posts ORDER BY published_at DESC").all(),
-      db.prepare('SELECT * FROM comments ORDER BY created_at DESC LIMIT 200').all()]);
-    return json({config,posts:posts.results,comments:comments.results});
+    const [config,posts,comments,drafts] = await Promise.all([settings(db),
+      db.prepare("SELECT slug,title,status,featured,published_at,updated_at,password<>'' AS locked,likes FROM posts ORDER BY published_at DESC").all(),
+      db.prepare('SELECT * FROM comments ORDER BY created_at DESC LIMIT 200').all(),
+      db.prepare('SELECT id,title,source_slug,updated_at FROM drafts ORDER BY updated_at DESC LIMIT 500').all()]);
+    return json({config,posts:posts.results,comments:comments.results,drafts:drafts.results});
+  }
+  const draftMatch=path.match(/^\/api\/admin\/drafts(?:\/([a-f0-9-]{36}))?$/);
+  if (draftMatch) {
+    const id=draftMatch[1];
+    if (!id && method==='GET') {
+      const {results}=await db.prepare('SELECT id,title,source_slug,updated_at FROM drafts ORDER BY updated_at DESC LIMIT 500').all();
+      return json({drafts:results});
+    }
+    if (!id) return fail('草稿编号无效。');
+    if (method==='GET') {
+      const row=await db.prepare('SELECT id,title,source_slug,data,updated_at FROM drafts WHERE id=?').bind(id).first();
+      return row ? json({draft:{...JSON.parse(row.data),id:row.id,title:row.title,source_slug:row.source_slug,updated_at:row.updated_at}}) : fail('草稿不存在。',404);
+    }
+    if (method==='DELETE') {
+      await db.prepare('DELETE FROM drafts WHERE id=?').bind(id).run();
+      return json({ok:true});
+    }
+    if (method==='PUT') {
+      const source=input.draft && typeof input.draft==='object' ? input.draft : {};
+      const title=truncate(source.title,200);
+      const sourceSlug=typeof source.source_slug==='string' && slugPattern.test(source.source_slug) ? source.source_slug : '';
+      const tags=Array.isArray(source.tags) ? [...new Set(source.tags.map(v=>truncate(v,40)).filter(Boolean))].slice(0,20) : [];
+      const published=typeof source.published_at==='string' && /^\d{4}-\d{2}-\d{2}$/.test(source.published_at) && Number.isFinite(Date.parse(source.published_at)) && new Date(source.published_at).toISOString().slice(0,10)===source.published_at ? source.published_at : today();
+      const data={
+        title,slug:truncate(source.slug,100),summary:truncate(source.summary,600),category:truncate(source.category,80),tags,
+        cover:media(source.cover),body:truncate(source.body,200000),audio:media(source.audio),video:media(source.video),
+        autoplay:!!source.autoplay,featured:!!source.featured,status:source.status==='published'?'published':'draft',published_at:published,
+      };
+      const updatedAt=new Date().toISOString();
+      await db.prepare('INSERT INTO drafts (id,title,source_slug,data,updated_at) VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,source_slug=excluded.source_slug,data=excluded.data,updated_at=excluded.updated_at')
+        .bind(id,title,sourceSlug,JSON.stringify(data),updatedAt).run();
+      return json({ok:true,id,title,source_slug:sourceSlug,updated_at:updatedAt});
+    }
+    return fail('方法不可用。',405);
   }
   if (path === '/api/admin/settings' && method === 'PUT') {
     const config = cleanSettings(input);
@@ -153,9 +188,16 @@ async function admin(req, env, path, input) {
       truncate(input.body,200000),media(input.audio),media(input.video),Number(!!input.autoplay),input.status === 'published' ? 'published' : 'draft',
       password,Number(!!input.featured),published,new Date().toISOString()];
     const columns = 'title,summary,category,tags,cover,body,audio,video,autoplay,status,password,featured,published_at,updated_at'.split(',');
-    if (oldSlug) await db.prepare('UPDATE posts SET '+columns.map(c=>c+'=?').join(',')+' WHERE slug=?').bind(...values,slug).run();
-    else {
-      const result = await db.prepare('INSERT INTO posts ('+columns.join(',')+',slug) VALUES ('+Array(15).fill('?').join(',')+') ON CONFLICT(slug) DO NOTHING').bind(...values,slug).run();
+    const write=oldSlug
+      ? db.prepare('UPDATE posts SET '+columns.map(c=>c+'=?').join(',')+' WHERE slug=?').bind(...values,slug)
+      : db.prepare('INSERT INTO posts ('+columns.join(',')+',slug) VALUES ('+Array(15).fill('?').join(',')+') ON CONFLICT(slug) DO NOTHING').bind(...values,slug);
+    let result;
+    const draftId=typeof input.draftId==='string' && /^[a-f0-9-]{36}$/.test(input.draftId) ? input.draftId : '';
+    if (draftId) {
+      const results=await db.batch([write,db.prepare('DELETE FROM drafts WHERE id=?').bind(draftId)]);
+      result=results[0];
+    } else result=await write.run();
+    if (!oldSlug) {
       if (!result.meta.changes) return fail('网址别名已存在。',409);
     }
     return json({slug}, oldSlug ? 200 : 201);

@@ -19,6 +19,9 @@ const app=document.querySelector('#app');
 let renderMarkdown;
 let renderDiagrams;
 let editorPreviewTimer=0;
+let draftSaveTimer=0;
+let draftSaveQueue=Promise.resolve();
+let editorDraftSequence=0;
 let codeEditorView;
 let editorThemeCompartment;
 let config=defaults, posts=samples.map(p=>({...p,likes:0})), online=false;
@@ -120,6 +123,56 @@ function updateEditorPreview() {
   preview.innerHTML=renderMarkdown(editor.value,{prefix:'live-preview'}).html;
   renderDiagrams?.(preview);
 }
+function draftStatus(form,message) {
+  const status=form?.querySelector('.draft-save-status');
+  if(status) {
+    status.textContent=message;
+    status.dataset.state=message.includes('失败')?'error':message.startsWith('已')?'saved':'pending';
+  }
+}
+function draftSnapshot(form) {
+  const fields=Object.fromEntries(new FormData(form));
+  return {
+    source_slug:form.dataset.sourceSlug||'',title:fields.title||'',slug:fields.slug||'',summary:fields.summary||'',
+    category:fields.category||'',tags:String(fields.tags||'').split(/[,，]/).map(tag=>tag.trim()).filter(Boolean),
+    published_at:fields.published_at||'',status:fields.status||'draft',cover:fields.cover||'',audio:fields.audio||'',video:fields.video||'',
+    autoplay:!!form.elements.autoplay?.checked,featured:!!form.elements.featured?.checked,body:fields.body||'',
+  };
+}
+function persistDraft(form,{manual=false,quiet=false}={}) {
+  if(!form?.isConnected||form.dataset.promoting==='true') return Promise.resolve();
+  clearTimeout(draftSaveTimer);
+  const id=form.dataset.draftId;
+  const data=draftSnapshot(form);
+  const sequence=++editorDraftSequence;
+  draftStatus(form,manual?'正在保存草稿…':'正在自动保存…');
+  draftSaveQueue=draftSaveQueue.catch(()=>{}).then(async()=>{
+    const result=await api('/api/admin/drafts/'+id,'PUT',{draft:data});
+    if(form.isConnected&&sequence===editorDraftSequence) {
+      draftStatus(form,(manual?'已手动保存':'已自动保存')+' · '+new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}));
+      if(location.pathname==='/admin/new') {
+        history.replaceState({},'','/admin/draft/'+id);
+        document.title='继续编辑草稿 · '+config.siteName;
+      }
+      form.dataset.draftDirty='false';
+      if(manual&&!quiet) toast('草稿已保存到草稿箱。');
+    }
+    return result;
+  }).catch(error=>{
+    if(form.isConnected&&sequence===editorDraftSequence) draftStatus(form,'自动保存失败 · '+error.message);
+    if(manual) throw error;
+  });
+  return draftSaveQueue;
+}
+function scheduleDraftSave(form,{immediate=false}={}) {
+  if(!form?.isConnected||form.dataset.promoting==='true') return;
+  editorDraftSequence++;
+  form.dataset.draftDirty='true';
+  draftStatus(form,'有未保存的修改…');
+  clearTimeout(draftSaveTimer);
+  if(immediate) persistDraft(form,{quiet:true});
+  else draftSaveTimer=setTimeout(()=>persistDraft(form,{quiet:true}),900);
+}
 function initializeEditor() {
   const editor=app.querySelector('[data-editor-source]');
   const mount=app.querySelector('#markdown-editor');
@@ -135,7 +188,7 @@ function initializeEditor() {
     {key:'Mod-b',run:wrapSelection('**','**','粗体文字')},
     {key:'Mod-i',run:wrapSelection('*','*','斜体文字')},
     {key:'Mod-k',run:wrapSelection('[','](https://example.com)','链接文字')},
-    {key:'Mod-s',run:()=>{app.querySelector('form[data-form="post"]')?.requestSubmit();return true;}},
+    {key:'Mod-s',run:()=>{const form=app.querySelector('form[data-form="post"]');if(form)persistDraft(form,{manual:true}).catch(error=>toast(error.message));return true;}},
   ]);
   codeEditorView=new EditorView({
     doc:editor.value,
@@ -149,6 +202,7 @@ function initializeEditor() {
       EditorView.updateListener.of(update=>{
         if(!update.docChanged)return;
         editor.value=update.state.doc.toString();
+        scheduleDraftSave(editor.form);
         clearTimeout(editorPreviewTimer);
         editorPreviewTimer=setTimeout(updateEditorPreview,180);
       }),
@@ -192,25 +246,35 @@ function settingsForm(s) {
     '<button class="button primary">保存配置</button><p role="status" class="form-status"></p></form>';
 }
 function dashboard(data) {
-  return heading('layout-dashboard','管理后台','管理文章、首页内容和读者留言。')+'<div class="admin-bar"><div class="filters" aria-label="后台栏目">'+[['posts','文章'],['settings','站点设置'],['comments','留言审核']].map(([key,label])=>'<button class="pill '+(adminTab===key?'selected':'')+'" data-admin-tab="'+key+'" aria-pressed="'+(adminTab===key)+'">'+label+'</button>').join('')+'</div><button class="button secondary" data-action="logout">'+icon('log-out',17)+' 退出</button></div><div id="admin-region">'+dashboardPanel(data)+'</div>';
+  const draftCount=(data.drafts||[]).length+data.posts.filter(p=>p.status==='draft').length;
+  return heading('layout-dashboard','管理后台','管理文章、草稿、站点设置和读者留言。')+'<div class="admin-bar"><div class="filters" aria-label="后台栏目">'+[['posts','文章'],['drafts','草稿箱 '+draftCount],['settings','站点设置'],['comments','留言审核']].map(([key,label])=>'<button class="pill '+(adminTab===key?'selected':'')+'" data-admin-tab="'+key+'" aria-pressed="'+(adminTab===key)+'">'+label+'</button>').join('')+'</div><button class="button secondary" data-action="logout">'+icon('log-out',17)+' 退出</button></div><div id="admin-region">'+dashboardPanel(data)+'</div>';
 }
 function dashboardPanel(data) {
   if (adminTab==='settings') return settingsForm(data.config);
+  if (adminTab==='drafts') return draftList(data);
   if (adminTab==='comments') return '<div class="panel admin-list">'+(data.comments.length ? data.comments.map(c=>'<div class="admin-row"><div><b>'+escape(c.name)+'</b> <small>'+escape(c.slug)+' · '+date(c.created_at)+'</small><p>'+escape(c.body)+'</p></div><div class="admin-actions"><button class="button secondary" data-comment="'+escape(c.id)+'" data-approve="'+Number(!c.approved)+'">'+(c.approved?'取消公开':'通过审核')+'</button><button class="icon-btn" data-delete-comment="'+escape(c.id)+'" aria-label="删除留言">'+icon('trash-2',17)+'</button></div></div>').join(''):'<p>目前没有留言。</p>')+'</div>';
   return '<div class="panel admin-list"><div class="admin-list-title"><h2>文章 · '+data.posts.length+'</h2><a class="button primary" href="/admin/new">'+icon('plus',17)+' 新建文章</a></div>'+data.posts.map(p=>'<div class="admin-row"><div><b>'+escape(p.title)+'</b><small>'+date(p.published_at)+' · '+(p.status==='published'?(p.published_at>new Date().toISOString().slice(0,10)?'定时发布':'已发布'):'草稿')+(p.locked?' · 密码保护':'')+(p.featured?' · 精选':'')+' · '+p.likes+' 赞</small></div><div class="admin-actions"><a class="button secondary" href="/admin/edit/'+escape(p.slug)+'">'+icon('pencil',16)+' 编辑</a><button class="icon-btn" data-delete-post="'+escape(p.slug)+'" aria-label="删除 '+escape(p.title)+'">'+icon('trash-2',17)+'</button></div></div>').join('')+'</div>';
 }
-function editPost(p={}) {
-  return '<a class="text-link article-back" href="/admin">← 返回管理后台</a>'+heading('pencil',p.slug?'编辑文章':'新建文章')+'<form class="panel admin-form" data-form="post" data-slug="'+escape(p.slug)+'"><div class="form-grid">'+
-    inputField('title','标题',p.title,'required maxlength="200"')+inputField('slug','网址别名',p.slug,p.slug?'readonly':'required pattern="[a-z0-9][a-z0-9\\-]{0,99}" placeholder="my-first-post"')+
+function draftList(data) {
+  const drafts=data.drafts||[];
+  const draftRows=drafts.map(d=>'<div class="admin-row"><div><b>'+escape(d.title||'未命名草稿')+'</b><small>自动保存于 '+date(d.updated_at)+' '+escape(String(d.updated_at||'').slice(11,16))+(d.source_slug?' · 来自文章 '+escape(d.source_slug):' · 未发布文章')+'</small></div><div class="admin-actions"><a class="button secondary" href="/admin/draft/'+escape(d.id)+'">'+icon('pencil',16)+' 继续编辑</a><button class="icon-btn" data-delete-draft="'+escape(d.id)+'" aria-label="删除草稿 '+escape(d.title||'未命名草稿')+'">'+icon('trash-2',17)+'</button></div></div>').join('');
+  const postDrafts=data.posts.filter(p=>p.status==='draft').map(p=>'<div class="admin-row"><div><b>'+escape(p.title||'未命名文章草稿')+'</b><small>文章草稿 · '+date(p.updated_at||p.published_at)+'</small></div><div class="admin-actions"><a class="button secondary" href="/admin/edit/'+escape(p.slug)+'">'+icon('pencil',16)+' 继续编辑</a></div></div>').join('');
+  return '<div class="panel admin-list"><div class="admin-list-title"><h2>草稿 · '+(drafts.length+data.posts.filter(p=>p.status==='draft').length)+'</h2><a class="button primary" href="/admin/new">'+icon('plus',17)+' 新建草稿</a></div><p class="draft-intro">修改后会自动保存到云端，不会公开发布。要公开文章，请在编辑页面把状态改为“已发布”并点击“保存文章”。</p>'+draftRows+postDrafts+(!draftRows&&!postDrafts?'<p class="draft-empty">草稿箱还是空的，开始写一篇吧。</p>':'')+'</div>';
+}
+function editPost(p={},draftId=crypto.randomUUID(),sourceSlug='') {
+  const existing=!!sourceSlug;
+  const status=p.status || 'draft';
+  return '<a class="text-link article-back" href="/admin">← 返回管理后台</a>'+heading('pencil',existing?'编辑文章':p.title?'继续编辑草稿':'新建草稿')+'<form class="panel admin-form" data-form="post" data-draft-id="'+escape(draftId)+'" data-source-slug="'+escape(sourceSlug)+'" data-post-slug="'+escape(existing?sourceSlug:'')+'"><div class="form-grid">'+
+    inputField('title','标题',p.title,'required maxlength="200"')+inputField('slug','网址别名',p.slug,existing?'required readonly':'required pattern="[a-z0-9][a-z0-9\\-]{0,99}" placeholder="my-first-post"')+
     inputField('category','分类',p.category)+inputField('tags','标签（逗号分隔）',p.tags?.join(', '))+
     inputField('published_at','发布日期',p.published_at||new Date().toISOString().slice(0,10),'type="date" required')+
-    '<label>发布状态<select name="status"><option value="draft">草稿</option><option value="published" '+(p.status==='published'?'selected':'')+'>发布</option></select></label>'+
+    '<label>发布状态<select name="status"><option value="draft" '+(status==='draft'?'selected':'')+'>草稿（不公开）</option><option value="published" '+(status==='published'?'selected':'')+'>已发布</option></select></label>'+
     inputField('cover','封面图片地址',p.cover)+inputField('audio','音乐地址',p.audio)+inputField('video','视频地址',p.video)+
-    inputField('newPassword',p.locked?'更换文章密码（留空保留）':'文章密码（可选）','','type="password" minlength="6" maxlength="200" autocomplete="new-password"')+
+    inputField('newPassword',p.locked?'更换文章密码（留空保留）':'文章密码（可选）','','type="password" minlength="6" maxlength="200" autocomplete="new-password"')+'<p class="draft-intro">出于安全考虑，文章密码不会存入草稿。保存文章时请重新输入密码。</p>'+
     '</div><div class="admin-actions">'+check('autoplay','打开文章时尝试播放音乐',p.autoplay)+check('featured','标为精选',p.featured)+(p.locked?check('clearPassword','移除文章密码',false):'')+'</div>'+
     area('summary','摘要',p.summary,'rows="3" maxlength="600"')+
     '<div class="editor-heading"><span>正文</span><small>支持完整 Markdown、数学公式、代码高亮和剧透语法</small></div>'+editorToolbar()+
-    '<div class="online-editor"><div class="code-editor-column"><label class="editor-input-label" for="post-body">Markdown 源码</label><textarea id="post-body-fallback" data-editor-source name="body" maxlength="200000" class="editor" placeholder="# 写下你的故事…" spellcheck="false">'+escape(p.body||'')+'</textarea><div class="code-editor-mount" id="markdown-editor"></div></div><section class="preview-pane" aria-label="实时预览"><div class="preview-label">实时预览</div><div class="markdown preview" id="md-preview"></div></section></div>'+editorHelp()+'<button class="button primary">保存文章</button><p role="status" class="form-status"></p></form>';
+    '<div class="online-editor"><div class="code-editor-column"><label class="editor-input-label" for="post-body">Markdown 源码</label><textarea id="post-body-fallback" data-editor-source name="body" maxlength="200000" class="editor" placeholder="# 写下你的故事…" spellcheck="false">'+escape(p.body||'')+'</textarea><div class="code-editor-mount" id="markdown-editor"></div></div><section class="preview-pane" aria-label="实时预览"><div class="preview-label">实时预览</div><div class="markdown preview" id="md-preview"></div></section></div>'+editorHelp()+'<div class="draft-save-row"><button type="button" class="button secondary" data-action="save-draft">'+icon('check',16)+' 手动保存草稿</button><span class="draft-save-status" role="status" aria-live="polite">自动保存已开启</span></div><button class="button primary">保存文章</button><p role="status" class="form-status"></p></form>';
 }
 function editorToolbar(){
   return '<div class="editor-toolbar" role="group" aria-label="Markdown 工具栏">'+
@@ -225,7 +289,7 @@ async function renderRoute({focus=false}={}) {
   const title=nav.find(x=>x[0]===path)?.[2];
   document.title=path==='/'?config.siteName+' · '+config.siteNote:(title||'Glog')+' · '+config.siteName;
   articleData=null;
-  if (path.startsWith('/post/') || path==='/about' || (path==='/' && config.blocks.length) || path==='/admin/new' || path.startsWith('/admin/edit/')) {
+  if (path.startsWith('/post/') || path==='/about' || (path==='/' && config.blocks.length) || path==='/admin/new' || path.startsWith('/admin/edit/') || path.startsWith('/admin/draft/')) {
     ({renderMarkdown,renderDiagrams} = await import('./markdown.js'));
     if (id!==routeId) return;
   }
@@ -237,7 +301,7 @@ async function renderRoute({focus=false}={}) {
   } else if (path==='/archive') content=archive();
   else if (path==='/about') content=heading('user-round','关于 '+config.owner)+
     '<article class="panel about-page">'+image(config.avatar,config.owner,'class="about-avatar"')+'<div class="markdown">'+renderMarkdown(config.about,{prefix:'about'}).html+'</div></article>';
-  else if (/^\/post\/[a-z0-9-]+$/.test(path) || path==='/admin' || path==='/admin/new' || /^\/admin\/edit\/[a-z0-9-]+$/.test(path)) {
+  else if (/^\/post\/[a-z0-9-]+$/.test(path) || path==='/admin' || path==='/admin/new' || /^\/admin\/edit\/[a-z0-9-]+$/.test(path) || /^\/admin\/draft\/[a-f0-9-]{36}$/.test(path)) {
     layout(path,'<p class="loading" role="status">正在加载…</p>');
     try {
       if (path.startsWith('/post/')) {
@@ -251,9 +315,14 @@ async function renderRoute({focus=false}={}) {
       } else if(path==='/admin') {
         dashboardData=await api('/api/admin/dashboard');
         content=dashboard(dashboardData);
+      } else if(path==='/admin/new') {
+        content=editPost({},crypto.randomUUID());
+      } else if(path.startsWith('/admin/edit/')) {
+        const data=await api('/api/admin/posts/'+path.split('/').at(-1));
+        content=editPost(data.post,crypto.randomUUID(),data.post.slug);
       } else {
-        const data=path.endsWith('/new') ? await api('/api/admin/dashboard') : await api('/api/admin/posts/'+path.split('/').at(-1));
-        content=editPost(data.post);
+        const data=await api('/api/admin/drafts/'+path.split('/').at(-1));
+        content=editPost(data.draft,data.draft.id,data.draft.source_slug);
       }
     } catch (e) {
       content=e.status===401 && path.startsWith('/admin') ? login() : e.status===404 ? notFound() : '<div class="panel empty"><p>'+escape(e.status?e.message:'暂时无法连接服务。请确认 Worker 正在运行。')+'</p><button class="button secondary" data-action="retry">重试</button></div>';
@@ -270,6 +339,8 @@ async function renderRoute({focus=false}={}) {
   }
 }
 function go(url) {
+  const activeDraft=app.querySelector('form[data-form="post"]');
+  if(activeDraft?.dataset.draftDirty==='true') scheduleDraftSave(activeDraft,{immediate:true});
   history.pushState({},'',url);
   filter='全部'; page=1; menuOpen=false;
   window.scrollTo(0,0);
@@ -314,7 +385,7 @@ app.addEventListener('click',async e=>{
   }
   const button=e.target.closest('button');
   if(!button)return;
-  const {action,filter:category,page:pageNumber,adminTab:tab,comment,approve,deleteComment,deletePost}=button.dataset;
+  const {action,filter:category,page:pageNumber,adminTab:tab,comment,approve,deleteComment,deletePost,deleteDraft}=button.dataset;
   if (category) { filter=category; page=1; updateListing(); [...app.querySelectorAll('[data-filter]')].find(x=>x.dataset.filter===category)?.focus(); }
   if (pageNumber) { page=Number(pageNumber); updateListing(); document.querySelector('#content').focus(); window.scrollTo(0,0); }
   if (tab && dashboardData) {adminTab=tab; document.querySelector('#admin-region').innerHTML=dashboardPanel(dashboardData); app.querySelectorAll('[data-admin-tab]').forEach(x=>{x.classList.toggle('selected',x.dataset.adminTab===tab);x.setAttribute('aria-pressed',String(x.dataset.adminTab===tab));});}
@@ -333,6 +404,7 @@ app.addEventListener('click',async e=>{
       button.setAttribute('aria-expanded',String(menuOpen)); button.innerHTML=icon(menuOpen?'x':'menu');
     }
     if(action==='retry') renderRoute();
+    if(action==='save-draft') await persistDraft(button.closest('form[data-form="post"]'),{manual:true});
     if(action==='play-audio') {await app.querySelector('.audio-box audio').play();button.hidden=true;}
     if(action==='like') {
       if(!online) {toast('请启动 Worker 后点赞。');return;}
@@ -366,9 +438,10 @@ app.addEventListener('click',async e=>{
       button.setAttribute('aria-pressed',String(editor?.classList.contains('source-only')));
       app.querySelector('[data-action="preview"]')?.setAttribute('aria-pressed','false');
     }
-    if(comment || deleteComment || deletePost) {
-      if((deleteComment||deletePost)&&!confirm('确定删除这条内容？'))return;
+    if(comment || deleteComment || deletePost || deleteDraft) {
+      if((deleteComment||deletePost||deleteDraft)&&!confirm('确定删除这条内容？'))return;
       if(deletePost) await api('/api/admin/posts/'+deletePost,'DELETE');
+      else if(deleteDraft) await api('/api/admin/drafts/'+deleteDraft,'DELETE');
       else await api('/api/admin/comments/'+(comment||deleteComment),comment?'PATCH':'DELETE',{approved:approve==='1'});
       if(deletePost) await refreshSite();
       dashboardData=await api('/api/admin/dashboard');
@@ -379,6 +452,12 @@ app.addEventListener('click',async e=>{
 });
 app.addEventListener('input',e=>{
   if(e.target.id==='search-input'){searchQuery=e.target.value;showResults();}
+  const draft=e.target.closest?.('form[data-form="post"]');
+  if(draft) scheduleDraftSave(draft);
+});
+app.addEventListener('change',e=>{
+  const draft=e.target.closest?.('form[data-form="post"]');
+  if(draft) scheduleDraftSave(draft);
 });
 app.addEventListener('keydown',e=>{
   const spoiler=e.target.closest?.('.md-spoiler');
@@ -453,14 +532,25 @@ app.addEventListener('submit',async e=>{
       await refreshSite();await renderRoute();toast('站点配置已保存。');
     }
     if(kind==='post'){
-      const slug=form.dataset.slug;
-      await api('/api/admin/posts'+(slug?'/'+slug:''),slug?'PUT':'POST',{...fields,tags:fields.tags.split(/[,，]/),autoplay:!!fields.autoplay,featured:!!fields.featured,clearPassword:!!fields.clearPassword});
+      clearTimeout(draftSaveTimer);
+      form.dataset.promoting='true';
+      await draftSaveQueue.catch(()=>{});
+      const current=Object.fromEntries(new FormData(form));
+      const slug=form.dataset.postSlug;
+      await api('/api/admin/posts'+(slug?'/'+slug:''),slug?'PUT':'POST',{...current,draftId:form.dataset.draftId,tags:String(current.tags||'').split(/[,，]/),autoplay:!!form.elements.autoplay.checked,featured:!!form.elements.featured.checked,clearPassword:!!form.elements.clearPassword?.checked});
       await refreshSite();go('/admin');toast('文章已保存。');
     }
-  } catch(e) { status.textContent=e.message; }
+  } catch(e) {
+    if(kind==='post') {
+      form.dataset.promoting='false';
+      scheduleDraftSave(form,{immediate:true});
+    }
+    status.textContent=e.message;
+  }
   finally { if(button)button.disabled=false; }
 });
-window.addEventListener('popstate',()=>{filter='全部';page=1;menuOpen=false;renderRoute();});
+window.addEventListener('popstate',()=>{const draft=app.querySelector('form[data-form="post"]');if(draft?.dataset.draftDirty==='true')scheduleDraftSave(draft,{immediate:true});filter='全部';page=1;menuOpen=false;renderRoute();});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){const draft=app.querySelector('form[data-form="post"]');if(draft?.dataset.draftDirty==='true')scheduleDraftSave(draft,{immediate:true});}});
 window.addEventListener('keydown',e=>{
   if((e.key==='/'&&!e.ctrlKey&&!e.metaKey&&!e.altKey||e.key.toLowerCase()==='k'&&(e.ctrlKey||e.metaKey))&&!e.target.closest?.('input,textarea,select,[contenteditable]')&&!app.querySelector('dialog[open]')){e.preventDefault();openSearch();}
   if(e.key==='Escape'&&menuOpen){menuOpen=false;app.querySelector('.sidebar')?.classList.remove('open');const b=app.querySelector('.mobile-menu');if(b){b.innerHTML=icon('menu');b.setAttribute('aria-expanded','false');b.focus();}}

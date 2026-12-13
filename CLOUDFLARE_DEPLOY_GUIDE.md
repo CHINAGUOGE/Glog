@@ -237,6 +237,7 @@ migrations/0002_examples.sql
 
 - 0001_init.sql 创建数据库表
 - 0002_examples.sql 插入 4 篇示例文章
+- 0003_drafts.sql 创建云端草稿箱。你发布的草稿内容会保存在 D1，不会公开显示
 
 第一次执行远程迁移时，示例文章会写入你的远程 D1。
 
@@ -262,9 +263,9 @@ npx wrangler d1 migrations apply glog --remote
 
 Wrangler 可能会询问是否继续。输入 y。
 
-成功后会看到迁移文件已经应用。
+成功后会看到尚未应用的迁移文件已经应用。当前项目会依次创建文章、站点设置、评论、点赞和云端草稿箱所需的数据表。
 
-这一步会创建 settings、posts、sessions、rate_limits、comments 和 reactions 表。
+这一步会创建 settings、posts、sessions、rate_limits、comments、reactions 和 drafts 表。
 
 ### 远程和本地的区别
 
@@ -495,6 +496,8 @@ npm run deploy
 ~~~
 
 如果没有新的数据库迁移，Wrangler 会提示没有迁移需要应用，这是正常的。
+
+Glog 新增数据库功能时，会新增一个编号递增的迁移文件，例如 0003_drafts.sql。先用上面的 --remote 命令应用所有尚未运行的迁移，再部署 Worker。这样线上草稿箱等新功能才会有对应的数据表。
 
 只修改前端或后端代码时，直接执行：
 
