@@ -58,7 +58,7 @@ function header(path) {
   const label=nav.find(x=>x[0]===path)?.[2] || (path.startsWith('/post/')?'文章':'管理后台');
   return '<header class="topbar"><div class="crumb"><button class="icon-btn mobile-menu" data-action="menu" aria-label="菜单" aria-controls="sidebar" aria-expanded="'+menuOpen+'">'+icon(menuOpen?'x':'menu')+'</button><span class="crumb-home">'+icon('house',16)+'</span><span class="crumb-dot">/</span><b>'+label+'</b></div><div class="top-actions"><button class="icon-btn" data-action="search" aria-label="搜索">'+icon('search',19)+'</button><button class="icon-btn" data-action="theme" aria-label="切换外观">'+icon(document.documentElement.dataset.theme==='dark'?'moon':'sun',20)+'</button></div></header>';
 }
-const footer=()=>'<footer class="footer"><span>© '+new Date().getFullYear()+' '+escape(config.siteName)+' <span class="footer-heart">♡</span> 用心记录每一天</span><a href="/rss.xml" target="_blank" rel="noopener">'+icon('rss',15)+' RSS</a></footer>';
+const footer=()=>'<footer class="footer"><span>© '+new Date().getFullYear()+' '+escape(config.siteName)+' <span class="footer-heart">♡</span> 用心记录每一天</span><div class="footer-links"><a href="/rss.xml" target="_blank" rel="noopener">'+icon('rss',15)+' RSS</a><a href="https://github.com/CHINAGUOGE/Glog" target="_blank" rel="noopener noreferrer">Powered by Glog</a></div></footer>';
 function layout(path, content) {
   codeEditorView?.destroy();
   codeEditorView=undefined;
